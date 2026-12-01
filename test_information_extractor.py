@@ -1,5 +1,5 @@
 import unittest
-from information_extractor import extract_receipt_info
+from information_extractor import extract_receipt_info, _verified_discount
 
 
 class InformationExtractorTests(unittest.TestCase):
@@ -127,6 +127,36 @@ SWEATER (PULLOVER)
         self.assertEqual(result["currency"], "KRW")
         self.assertEqual(result["validation"]["taxable_amount"], 5728)
         self.assertEqual(result["validation"]["vat_amount"], 572)
+
+
+    def test_discount_guard(self):
+        cases = [
+            (["합계 19,000"], 29000, 19000, None),
+            (["맥도날드 업 구론", "3,000"], 9300, 6300, 3000),
+            (["할인 -3,000"], 9300, 6300, 3000),
+            (["쿠폰", "2,000"], 9300, 6300, None),
+            ([], 19000, 19000, 0),
+            ([], 15000, 19000, None),
+            ([], None, 19000, None),
+        ]
+        for lines, item_sum, total, expected in cases:
+            with self.subTest(lines=lines, item_sum=item_sum):
+                self.assertEqual(_verified_discount(lines, item_sum, total), expected)
+
+    def test_mixed_tax_estimate(self):
+        result = extract_receipt_info("합계 16,000\n면세금액 5,000\n부가세 1,000")
+        v = result["validation"]
+        self.assertEqual(result["total"], 16000)
+        self.assertEqual(v["taxable_amount"], 10000)
+        self.assertEqual(v["tax_free_amount"], 5000)
+        self.assertEqual(v["taxable_source"], "estimated")
+        self.assertIsNone(v["total_matches_tax_plus_vat"])
+
+    def test_estimated_tax_is_not_independent_validation(self):
+        v = extract_receipt_info("합계 11,000\n부가세 1,000")["validation"]
+        self.assertEqual(v["taxable_amount"], 10000)
+        self.assertEqual(v["taxable_source"], "estimated")
+        self.assertIsNone(v["total_matches_tax_plus_vat"])
 
 
 if __name__ == "__main__":
