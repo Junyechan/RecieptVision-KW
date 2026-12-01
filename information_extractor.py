@@ -582,6 +582,34 @@ def _merge_ocr_variant_lines(variants: dict[str, Any]) -> list[dict[str, Any]]:
     ))
 
 
+DISCOUNT_PATTERN = re.compile(
+    r"할인|쿠폰|에누리|discount|coupon|맥도날드\s*(?:앱|업)\s*구론", re.I
+)
+TAX_FREE_LABELS = ("면세금액", "면세", "taxfree", "taxexempt")
+
+
+def _verified_discount(lines, item_sum, total):
+    if item_sum is None or total is None:
+        return None
+    difference = item_sum - total
+    matches = [i for i, line in enumerate(lines) if DISCOUNT_PATTERN.search(line)]
+    if difference == 0 and not matches:
+        return 0
+    if difference <= 0:
+        return None
+    for i in matches:
+        suffix = DISCOUNT_PATTERN.split(lines[i])[-1].strip()
+        candidates = [suffix]
+        if not suffix and i + 1 < len(lines):
+            candidates.append(lines[i + 1].strip())
+        for candidate in candidates:
+            if re.fullmatch(r"[:\s]*[-−]?\s*\d[\d,]*\s*원?", candidate):
+                amount = int(re.sub(r"[^0-9]", "", candidate))
+                if amount == difference:
+                    return amount
+    return None
+
+
 def extract_receipt_info(ocr_result: str | dict[str, Any] | Iterable[str]) -> dict[str, Any]:
     """Return merchant, date, items, total, currency and raw OCR text."""
     line_data: list[dict[str, Any]] = []
@@ -625,23 +653,31 @@ def extract_receipt_info(ocr_result: str | dict[str, Any] | Iterable[str]) -> di
 
     # Report reconciliation rather than fabricating a balancing item/price.
     item_sum = sum(item["price"] for item in items) if items else None
-    discount = item_sum - total if item_sum is not None and total is not None and item_sum > total else 0
+    discount = _verified_discount(lines, item_sum, total)
     taxable = _extract_labeled_amount(lines, TAX_LABELS)
     vat = _extract_labeled_amount(lines, VAT_LABELS)
-    # Some Korean card slips split the vertical "과세" label into isolated
-    # OCR fragments. If total and VAT are available, taxable amount is safely
-    # recoverable from the accounting identity total - VAT.
-    if taxable is None and total is not None and vat is not None and total >= vat:
-        taxable = total - vat
+    tax_free = _extract_labeled_amount(lines, TAX_FREE_LABELS)
+    has_tax_free_label = any(any(label in _compact(line) for label in TAX_FREE_LABELS) for line in lines)
+    taxable_source = "ocr" if taxable is not None else None
+    # Without a tax-free label, assume an ordinary fully taxable receipt.
+    # Mark derived values as estimates, not independent validation evidence.
+    if taxable is None and total is not None and vat is not None:
+        if not has_tax_free_label or tax_free is not None:
+            candidate = total - vat - (tax_free or 0)
+            if candidate >= 0:
+                taxable = candidate
+                taxable_source = "estimated"
     tax_sum = taxable + vat if taxable is not None and vat is not None else None
     diagnostics = {
         "item_count": len(items),
         "item_sum": item_sum,
         "taxable_amount": taxable,
         "vat_amount": vat,
+        "tax_free_amount": tax_free,
+        "taxable_source": taxable_source,
         "tax_plus_vat": tax_sum,
         "total_matches_item_sum": total == item_sum if total is not None and item_sum is not None else None,
-        "total_matches_tax_plus_vat": total == tax_sum if total is not None and tax_sum is not None else None,
+        "total_matches_tax_plus_vat": total == tax_sum if total is not None and tax_sum is not None and taxable_source == "ocr" and not has_tax_free_label else None,
     }
     return {
         "merchant": merchant,
