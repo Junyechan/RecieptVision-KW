@@ -1,5 +1,5 @@
 import unittest
-from information_extractor import extract_receipt_info
+from information_extractor import extract_receipt_info, _verified_discount
 
 
 class InformationExtractorTests(unittest.TestCase):
@@ -87,6 +87,76 @@ SWEATER (PULLOVER)
         result = extract_receipt_info({"text": "", "lines": ["2026-10-25", "TOTAL 1,500"]})
         self.assertEqual(result["date"], "2026-10-25")
         self.assertEqual(result["total"], 1500)
+
+    def test_korean_receipt_items_merchant_and_tax_reconciliation(self):
+        def box(x1, y1, x2, y2):
+            return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+
+        def entry(text, x1, y1, x2, y2, confidence=0.9):
+            return {"text": text, "box": box(x1, y1, x2, y2), "confidence": confidence}
+
+        ocr = {
+            "text": "2026-10-28\nTotal 6,300\n부가세 572\n빼도날드중계점",
+            "lines": [
+                entry("OTY ITEM", 20, 90, 130, 115),
+                entry("더불 불고기 버거", 30, 120, 250, 148),
+                entry("4,700", 410, 120, 480, 148),
+                entry("후렌치 후라이-M단품", 30, 155, 290, 183),
+                entry("2,600", 410, 155, 480, 183),
+                entry("탄산음료 씨선택", 30, 190, 250, 218),
+                entry("2,000", 410, 190, 480, 218),
+                entry("맥도날드 앱 쿠폰", 30, 225, 260, 253),
+                entry("3,000", 410, 225, 480, 253),
+                entry("Suhtotal", 20, 265, 130, 290),
+                entry("Total 6,300", 20, 300, 480, 325),
+                entry("부가세 572", 20, 340, 480, 365),
+                entry("빼도날드중계점", 20, 390, 250, 418),
+            ],
+        }
+        result = extract_receipt_info(ocr)
+        self.assertEqual(result["merchant"], "맥도날드중계점")
+        self.assertEqual(result["date"], "2026-10-28")
+        self.assertEqual([item["price"] for item in result["items"]], [4700, 2600, 2000])
+        self.assertEqual([item["name"] for item in result["items"]], [
+            "더블 불고기 버거", "후렌치 후라이-M단품", "탄산음료 M"
+        ])
+        self.assertEqual(result["validation"]["item_count"], 3)
+        self.assertEqual(result["validation"]["item_sum"], 9300)
+        self.assertEqual(result["total"], 6300)
+        self.assertEqual(result["discount"], 3000)
+        self.assertEqual(result["currency"], "KRW")
+        self.assertEqual(result["validation"]["taxable_amount"], 5728)
+        self.assertEqual(result["validation"]["vat_amount"], 572)
+
+
+    def test_discount_guard(self):
+        cases = [
+            (["합계 19,000"], 29000, 19000, None),
+            (["맥도날드 업 구론", "3,000"], 9300, 6300, 3000),
+            (["할인 -3,000"], 9300, 6300, 3000),
+            (["쿠폰", "2,000"], 9300, 6300, None),
+            ([], 19000, 19000, 0),
+            ([], 15000, 19000, None),
+            ([], None, 19000, None),
+        ]
+        for lines, item_sum, total, expected in cases:
+            with self.subTest(lines=lines, item_sum=item_sum):
+                self.assertEqual(_verified_discount(lines, item_sum, total), expected)
+
+    def test_mixed_tax_estimate(self):
+        result = extract_receipt_info("합계 16,000\n면세금액 5,000\n부가세 1,000")
+        v = result["validation"]
+        self.assertEqual(result["total"], 16000)
+        self.assertEqual(v["taxable_amount"], 10000)
+        self.assertEqual(v["tax_free_amount"], 5000)
+        self.assertEqual(v["taxable_source"], "estimated")
+        self.assertIsNone(v["total_matches_tax_plus_vat"])
+
+    def test_estimated_tax_is_not_independent_validation(self):
+        v = extract_receipt_info("합계 11,000\n부가세 1,000")["validation"]
+        self.assertEqual(v["taxable_amount"], 10000)
+        self.assertEqual(v["taxable_source"], "estimated")
+        self.assertIsNone(v["total_matches_tax_plus_vat"])
 
 
 if __name__ == "__main__":
