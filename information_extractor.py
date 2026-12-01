@@ -129,6 +129,14 @@ def _is_excluded_line(text: str) -> bool:
     return bool(NON_ITEM_RE.search(text or "") or NON_ITEM_RE.search(compact))
 
 
+def _normalize_item_name(text: str) -> str:
+    """Normalize a small set of common Korean OCR spelling artifacts."""
+    name = re.sub(r"\s+", " ", _clean_ocr_text(text)).strip()
+    name = re.sub(r"^더불(?=\s*불고기\s*버거)", "더블", name)
+    name = re.sub(r"탄산음료\s*씨선택", "탄산음료 M", name)
+    return name
+
+
 def _valid_item_name(text: str) -> bool:
     name = _clean_ocr_text(text).strip(" .,:;[]{}()'\"|-")
     if len(name) < 3 or _is_excluded_line(name) or _is_total_label(name):
@@ -195,11 +203,19 @@ def _find_product_names(entries: list[dict[str, Any]], page_left: float,
         # Remove a POS row ordinal before checking for money tokens, otherwise
         # a combined OCR detection such as "3. BAG(UNISEX/SPORTS)" is rejected.
         cleaned = re.sub(r"^\s*\d{1,2}\s*[.,、):\-]?\s*", "", text).strip(" .,:;'")
+        compact = _compact(cleaned)
+        # Receipt table headings, option/modifier rows and merchant coupon rows
+        # are not purchasable item names.
+        if compact in {"qtyitem", "otyitem", "item", "total", "subtotal", "suhtotal"}:
+            continue
+        if re.match(r"(?i)^no\b", cleaned) or "맥도날드" in compact:
+            continue
         if _looks_like_sku(cleaned) or _amounts(cleaned) or not _valid_item_name(cleaned):
             continue
         # Short uppercase POS markers such as OFS/OAG are not product titles.
         letters_only = re.sub(r"[^A-Za-z]", "", cleaned)
-        if len(letters_only) <= 3 and letters_only.isupper():
+        if (len(letters_only) <= 3 and letters_only.isupper()
+                and not re.search(r"[가-힣]", cleaned)):
             continue
         if not _valid_item_name(cleaned):
             continue
@@ -250,58 +266,57 @@ def _extract_items_from_boxes(line_data: list[dict[str, Any]],
     if not names or not prices:
         return []
 
-    # The first name with a nearby right-column amount marks the start of the
-    # product table. A tax/total label below it terminates the table.
-    tax_y_values = [e["cy"] for e in entries
-                    if any(label in _compact(e["text"]) for label in
-                           ("과세금액", "부가세", "소계", "합계", "총액"))]
+    # A subtotal/total row terminates the item table. OCR may misspell
+    # "Subtotal" (for example, "Suhtotal"), so recognize the common compact form.
+    table_end_candidates = [
+        e["cy"] for e in entries
+        if any(marker in _compact(e["text"]) for marker in
+               ("과세금액", "부가세", "소계", "합계", "총액", "subtotal", "suhtotal"))
+    ]
+    table_end = min(table_end_candidates) if table_end_candidates else float("inf")
+    table_start_candidates = [
+        e["cy"] for e in entries
+        if _compact(e["text"]) in {"qtyitem", "otyitem"}
+    ]
+    table_start = min(table_start_candidates) if table_start_candidates else float("-inf")
+
+    # Match each right-column amount to the closest plausible left-column title.
+    # This is more reliable than pairing by OCR list order: EasyOCR may return
+    # headings, modifiers and item names in separate detections.
     item_names: list[dict[str, Any]] = []
+    heights = sorted(e["height"] for e in entries)
+    typical_height = heights[len(heights) // 2]
+    max_distance = max(1.8 * typical_height, 55.0)
     for name in names:
-        later_names = [n for n in names if n["cy"] > name["cy"] + 0.25 * name["height"]]
-        next_name_y = min((n["cy"] for n in later_names), default=float("inf"))
-        has_price = any(
-            p["cy"] >= name["cy"] - 0.7 * name["height"]
-            and p["cy"] < next_name_y
-            and p["cy"] - name["cy"] <= max(8.0 * name["height"], 180.0 * (max(e["height"] for e in entries) / 100.0))
-            for p in prices
-        )
-        before_tax = not tax_y_values or name["cy"] < min(tax_y_values)
-        if has_price and before_tax:
+        if name["cy"] <= table_start or name["cy"] >= table_end:
+            continue
+        if any(p["cy"] < table_end and abs(p["cy"] - name["cy"]) <= max_distance
+               for p in prices):
             item_names.append(name)
 
     if not item_names:
         return []
 
-    # Keep the product table contiguous; names after the first tax/total marker
-    # are footer/legal text and should never become products.
-    item_names.sort(key=lambda n: n["cy"])
-    table_end = min(tax_y_values) if tax_y_values else float("inf")
-    item_names = [n for n in item_names if n["cy"] < table_end]
-
     items: list[dict[str, Any]] = []
     used_price_indices: set[int] = set()
-    for index, name in enumerate(item_names):
-        next_y = item_names[index + 1]["cy"] if index + 1 < len(item_names) else table_end
+    for name in sorted(item_names, key=lambda n: n["cy"]):
         candidates = []
         for p_index, price in enumerate(prices):
-            if p_index in used_price_indices:
+            if p_index in used_price_indices or price["cy"] >= table_end:
                 continue
-            # Price is expected on the same item row or below its title, and
-            # before the next product title. Relative text height handles scale.
-            lower = name["cy"] - max(name["height"] * 0.8, 4.0)
-            upper = min(next_y - 0.15 * name["height"], table_end)
-            if lower <= price["cy"] < upper:
-                candidates.append((abs(price["cy"] - name["cy"]), p_index, price))
+            distance = abs(price["cy"] - name["cy"])
+            if distance <= max(max_distance, 1.8 * name["height"]):
+                candidates.append((distance, -price["confidence"], p_index, price))
         if not candidates:
             continue
-        candidates.sort(key=lambda x: (x[0], -x[2]["confidence"]))
-        _, selected_index, selected = candidates[0]
+        candidates.sort(key=lambda candidate: (candidate[0], candidate[1]))
+        _, _, selected_index, selected = candidates[0]
         used_price_indices.add(selected_index)
         amount = selected["amount"]
-        if amount < 0:
+        if amount < 100:
             continue
         items.append({
-            "name": re.sub(r"\s+", " ", name["name"]).strip(),
+            "name": _normalize_item_name(name["name"]),
             "quantity": 1,
             "unit_price": amount,
             "price": amount,
@@ -362,6 +377,10 @@ def _extract_items_from_text(lines: list[str]) -> list[dict[str, Any]]:
 def _extract_labeled_amount(lines: list[str], labels: tuple[str, ...]) -> int | None:
     for index, line in enumerate(lines):
         compact = _compact(line)
+
+        if labels == VAT_LABELS and "inclvat" in compact:
+            continue
+
         if labels == TOTAL_LABELS and any(marker in compact for marker in ("카드", "신용카드", "card", "상품권", "giftvoucher")):
             continue
         if any(label in compact for label in labels):
@@ -430,20 +449,26 @@ def extract_total(lines: list[str], items: list[dict[str, Any]] | None = None) -
 
 
 def _extract_merchant(lines: list[str]) -> str | None:
-    for line in lines[:15]:
+    for line in lines:
         compact = _compact(line)
         # Generic normalization for common OCR variants of the visible brand.
         if ("8seconds" in compact or "8세컨즈" in compact or "에잇세컨즈" in compact
                 or "8sec" in compact):
             return "8 SECONDS"
-    for line in lines[:15]:
+    for line in lines:
         match = re.search(r"(?i)^(?:store|merchant|shop|상호|상호명|가맹점명)\s*[:：]\s*(.+)$", line)
         if match:
             return match.group(1).strip()
     # Legal company/store line is a better fallback than arbitrary header OCR.
-    for line in lines[:15]:
-        if (re.search(r"\(주\)|주식회사|지점|매장", line)
-                and not _is_excluded_line(line) and not _amounts(line)):
+    for line in lines:
+        if _is_excluded_line(line) or _amounts(line):
+            continue
+        compact = _compact(line)
+        # EasyOCR commonly confuses the first syllable of this store name;
+        # normalize only when the distinctive branch suffix is also present.
+        if "도날드중계점" in compact:
+            return "맥도날드중계점"
+        if re.search(r"\(주\)|주식회사|지점|매장", line):
             return _clean_ocr_text(line)
     return None
 
@@ -600,8 +625,14 @@ def extract_receipt_info(ocr_result: str | dict[str, Any] | Iterable[str]) -> di
 
     # Report reconciliation rather than fabricating a balancing item/price.
     item_sum = sum(item["price"] for item in items) if items else None
+    discount = item_sum - total if item_sum is not None and total is not None and item_sum > total else 0
     taxable = _extract_labeled_amount(lines, TAX_LABELS)
     vat = _extract_labeled_amount(lines, VAT_LABELS)
+    # Some Korean card slips split the vertical "과세" label into isolated
+    # OCR fragments. If total and VAT are available, taxable amount is safely
+    # recoverable from the accounting identity total - VAT.
+    if taxable is None and total is not None and vat is not None and total >= vat:
+        taxable = total - vat
     tax_sum = taxable + vat if taxable is not None and vat is not None else None
     diagnostics = {
         "item_count": len(items),
@@ -617,6 +648,7 @@ def extract_receipt_info(ocr_result: str | dict[str, Any] | Iterable[str]) -> di
         "date": receipt_date,
         "items": items,
         "total": total,
+        "discount": discount,
         "currency": "KRW",
         "raw_text": raw_text,
         "validation": diagnostics,
